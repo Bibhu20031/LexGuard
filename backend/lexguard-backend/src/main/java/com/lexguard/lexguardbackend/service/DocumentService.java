@@ -1,6 +1,5 @@
 package com.lexguard.lexguardbackend.service;
 
-
 import com.lexguard.lexguardbackend.dto.DocumentRequest;
 import com.lexguard.lexguardbackend.dto.DocumentResponse;
 import com.lexguard.lexguardbackend.dto.UploadDocumentResponse;
@@ -46,34 +45,34 @@ public class DocumentService {
         );
     }
 
-    public DocumentResponse createDocument(DocumentRequest request){
+    public DocumentResponse createDocument(DocumentRequest request) {
         User user = currentUserService.getCurrentUser();
 
         Document document = new Document();
-
         document.setUser(user);
         document.setFileName(request.getFileName());
         document.setUploadTime(LocalDateTime.now());
 
-       Document saved= documentRepository.save(document);
+        Document saved = documentRepository.save(document);
 
-       return mapToResponse(saved);
+        return mapToResponse(saved);
     }
 
-    public List<DocumentResponse> getAllDocuments(){
+    public List<DocumentResponse> getAllDocuments() {
         User user = currentUserService.getCurrentUser();
 
         List<Document> docs = documentRepository.findByUser(user);
 
         return docs.stream()
-                .map(d -> mapToResponse(d))//convert every d into DocumentResponse and then list to return
+                .map(this::mapToResponse)
                 .collect(Collectors.toList());
     }
 
-    public void deleteDocument(Long documentId){
+    public void deleteDocument(Long documentId) {
         User user = currentUserService.getCurrentUser();
 
-        Document doc = documentRepository.findByIdAndUser(documentId, user).orElseThrow(() -> new RuntimeException("Document not found"));
+        Document doc = documentRepository.findByIdAndUser(documentId, user)
+                .orElseThrow(() -> new RuntimeException("Document not found"));
 
         documentRepository.delete(doc);
     }
@@ -86,41 +85,40 @@ public class DocumentService {
             throw new RuntimeException("File is empty");
         }
 
-        if (!file.getOriginalFilename().endsWith(".pdf")) {
+        if (file.getOriginalFilename() == null || !file.getOriginalFilename().endsWith(".pdf")) {
             throw new RuntimeException("Only PDF files allowed");
         }
 
-        String extractedText =
-                pdfService.extractText(file);
+        String extractedText = pdfService.extractText(file);
 
         Document document = new Document();
-
         document.setUser(user);
         document.setFileName(file.getOriginalFilename());
         document.setUploadTime(LocalDateTime.now());
         document.setExtractedText(extractedText);
 
-        Document saved =
-                documentRepository.save(document);
+        Document saved = documentRepository.save(document);
 
-        List<String> clauses = clauseSegmentationService.segmentClauses(extractedText);
+        List<String> clauseTexts = clauseSegmentationService.segmentClauses(extractedText);
 
-        for (String clauseText : clauses) {
+        List<Clause> clausesToSave = clauseTexts.stream()
+                .map(clauseText -> {
+                    Clause clause = new Clause();
+                    clause.setDocument(saved);
+                    clause.setClauseText(clauseText);
+                    return clause;
+                })
+                .toList();
 
-            Clause clause = new Clause();
+        List<Clause> savedClauses = clauseRepository.saveAll(clausesToSave);
 
-            clause.setDocument(saved);
-            clause.setClauseText(clauseText);
-
-            Clause savedClause = clauseRepository.save(clause);
-
-            clauseEmbeddingService.generateAndStoreEmbedding(savedClause);
-        }
+        // Single batched embedding call instead of calling Gemini in a loop
+        clauseEmbeddingService.generateAndStoreEmbeddings(savedClauses);
 
         return new UploadDocumentResponse(
                 saved.getId(),
                 saved.getFileName(),
-                clauses.size(),
+                savedClauses.size(),
                 "PDF uploaded successfully"
         );
     }

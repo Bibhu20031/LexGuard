@@ -18,17 +18,27 @@ public class ClauseVectorService {
     }
 
     public void storeClauseEmbedding(Clause clause) {
+        storeClauseEmbeddings(List.of(clause));
+    }
 
-        Document document = new Document(
-                clause.getClauseText(),
-                Map.of(
-                        "clauseId", clause.getId(),
-                        "documentId", clause.getDocument().getId(),
-                        "userId", clause.getDocument().getUser().getId(),
-                        "type", "CLAUSE"
-                )
-        );
+    public void storeClauseEmbeddings(List<Clause> clauses) {
+        if (clauses == null || clauses.isEmpty()) {
+            return;
+        }
 
-        vectorStore.add(List.of(document));
+        List<Document> documents = clauses.stream()
+                .map(clause -> new Document(
+                        clause.getClauseText(),
+                        Map.of(
+                                "clauseId", clause.getId(),
+                                "documentId", clause.getDocument().getId(),
+                                "userId", clause.getDocument().getUser().getId(),
+                                "type", "CLAUSE"
+                        )
+                ))
+                .toList();
+
+        // Single batched embedding API call + batch pgvector insert
+        vectorStore.add(documents);
     }
 }

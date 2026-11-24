@@ -11,6 +11,7 @@ import com.lexguard.lexguardbackend.repository.DocumentRepository;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 @Service
@@ -49,46 +50,62 @@ public class ContractAnalysisService {
 
         List<Clause> clauses = clauseRepository.findByDocument(document);
 
-        List<RiskAnalysisResponse> analyses = new ArrayList<>();
+        List<RiskAnalysisResponse> aiAnalyses = new ArrayList<>(Collections.nCopies(clauses.size(), null));
+        List<Integer> missIndices = new ArrayList<>();
+        List<RiskAnalysisRequest> missRequests = new ArrayList<>();
 
-        for (Clause clause : clauses) {
+        // 1. Check Redis first; only fetch RAG context for cache misses
+        for (int i = 0; i < clauses.size(); i++) {
+            Clause clause = clauses.get(i);
+            RiskAnalysisResponse cached = geminiRiskAnalysisService.getCachedAnalysis(clause.getClauseText());
+
+            if (cached != null) {
+                aiAnalyses.set(i, cached);
+                continue;
+            }
 
             List<org.springframework.ai.document.Document> similarClauses =
                     clauseRetrievalService.findSimilarClauses(
                             clause.getClauseText(),
-                            3
+                            3,
+                            clause.getId()
                     );
 
             String context = similarClauses.stream()
                     .map(org.springframework.ai.document.Document::getText)
                     .reduce("", (a, b) -> a + "\n\n" + b);
 
-            RiskAnalysisRequest request = new RiskAnalysisRequest(
-                    clause.getClauseText(),
-                    context
+            missIndices.add(i);
+            missRequests.add(new RiskAnalysisRequest(clause.getClauseText(), context));
+        }
+
+        // 2. Call Gemini in batches for all cache misses
+        if (!missRequests.isEmpty()) {
+            List<RiskAnalysisResponse> freshAnalyses = geminiRiskAnalysisService.analyzeClausesBatch(missRequests);
+            for (int j = 0; j < missIndices.size(); j++) {
+                aiAnalyses.set(missIndices.get(j), freshAnalyses.get(j));
+            }
+        }
+
+        // 3. Calculate final risk scores and update each Clause entity
+        List<RiskAnalysisResponse> finalAnalyses = new ArrayList<>(clauses.size());
+
+        for (int i = 0; i < clauses.size(); i++) {
+            Clause clause = clauses.get(i);
+            RiskAnalysisResponse aiAnalysis = aiAnalyses.get(i);
+
+            Integer finalRiskScore = riskScoringService.calculateRiskScore(
+                    aiAnalysis.getRiskLevel(),
+                    clause.getClauseText()
             );
 
-            RiskAnalysisResponse aiAnalysis =
-                    geminiRiskAnalysisService.analyzeClause(request);
-
-            Integer finalRiskScore =
-                    riskScoringService.calculateRiskScore(
-                            aiAnalysis.getRiskLevel(),
-                            clause.getClauseText()
-                    );
-
-            String finalRiskLevel =
-                    riskScoringService.determineRiskLevel(
-                            finalRiskScore
-                    );
+            String finalRiskLevel = riskScoringService.determineRiskLevel(finalRiskScore);
 
             clause.setRiskScore(finalRiskScore.doubleValue());
             clause.setRiskLevel(finalRiskLevel);
             clause.setRiskExplanation(aiAnalysis.getExplanation());
 
-            clauseRepository.save(clause);
-
-            analyses.add(
+            finalAnalyses.add(
                     new RiskAnalysisResponse(
                             finalRiskLevel,
                             finalRiskScore,
@@ -97,9 +114,12 @@ public class ContractAnalysisService {
             );
         }
 
+        // 4. Batch save all clauses to PostgreSQL
+        clauseRepository.saveAll(clauses);
+
         return new ContractAnalysisResponse(
                 documentId,
-                analyses
+                finalAnalyses
         );
     }
 }

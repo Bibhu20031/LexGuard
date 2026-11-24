@@ -21,12 +21,7 @@ public class ClauseRetrievalService {
         this.vectorStore = vectorStore;
     }
 
-    public List<Document> findSimilarClauses(
-            String query,
-            int topK
-//            Long userId
-    ) {
-
+    public List<Document> findSimilarClauses(String query, int topK) {
         User user = currentUserService.getCurrentUser();
         Long userId = user.getId();
 
@@ -34,6 +29,19 @@ public class ClauseRetrievalService {
                 .query(query)
                 .topK(topK)
                 .filterExpression("userId == " + userId)
+                .build();
+
+        return vectorStore.similaritySearch(searchRequest);
+    }
+
+    public List<Document> findSimilarClauses(String query, int topK, Long excludeClauseId) {
+        User user = currentUserService.getCurrentUser();
+        Long userId = user.getId();
+
+        SearchRequest searchRequest = SearchRequest.builder()
+                .query(query)
+                .topK(topK)
+                .filterExpression("userId == " + userId + " && clauseId != " + excludeClauseId)
                 .build();
 
         return vectorStore.similaritySearch(searchRequest);
