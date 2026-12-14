@@ -46,4 +46,17 @@ public class ClauseRetrievalService {
 
         return vectorStore.similaritySearch(searchRequest);
     }
+
+    public List<Document> findSimilarClausesForDocument(String query, Long documentId, int topK) {
+        User user = currentUserService.getCurrentUser();
+        Long userId = user.getId();
+
+        SearchRequest searchRequest = SearchRequest.builder()
+                .query(query)
+                .topK(topK)
+                .filterExpression("userId == " + userId + " && documentId == " + documentId)
+                .build();
+
+        return vectorStore.similaritySearch(searchRequest);
+    }
 }

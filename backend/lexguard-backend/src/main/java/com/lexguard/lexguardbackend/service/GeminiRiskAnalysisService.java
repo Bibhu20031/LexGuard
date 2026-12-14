@@ -26,7 +26,7 @@ public class GeminiRiskAnalysisService {
 
     private static final Duration CACHE_TTL = Duration.ofHours(24);
     private static final String CACHE_PREFIX = "lexguard:risk:";
-    private static final int BATCH_SIZE = 10;
+    private static final int BATCH_SIZE = 5;
 
     private final ChatClient chatClient;
     private final RedisService redisService;
@@ -48,7 +48,7 @@ public class GeminiRiskAnalysisService {
     }
 
     public RiskAnalysisResponse getCachedAnalysis(String clauseText) {
-        String cacheKey = generateCacheKey(new RiskAnalysisRequest(clauseText, ""));
+        String cacheKey = generateCacheKey(clauseText);
         String cachedResponse = redisService.getValue(cacheKey);
         if (cachedResponse != null) {
             try {
@@ -61,20 +61,54 @@ public class GeminiRiskAnalysisService {
         return null;
     }
 
+    /**
+     * Fetches cached risk analyses for all clauses in a single Redis MGET round-trip.
+     * Returned list matches input order, with null entries for cache misses.
+     */
+    public List<RiskAnalysisResponse> getCachedAnalyses(List<String> clauseTexts) {
+        if (clauseTexts == null || clauseTexts.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<String> keys = clauseTexts.stream()
+                .map(this::generateCacheKey)
+                .toList();
+
+        List<String> rawValues = redisService.getValues(keys);
+        List<RiskAnalysisResponse> results = new ArrayList<>(clauseTexts.size());
+
+        int hits = 0;
+        for (int i = 0; i < clauseTexts.size(); i++) {
+            String cachedResponse = rawValues.get(i);
+            if (cachedResponse != null) {
+                try {
+                    results.add(objectMapper.readValue(cachedResponse, RiskAnalysisResponse.class));
+                    hits++;
+                    continue;
+                } catch (JsonProcessingException e) {
+                    log.warn("Invalid cached risk analysis at index {}; ignoring", i);
+                }
+            }
+            results.add(null);
+        }
+
+        log.info("Redis MGET completed: {}/{} cache HITs", hits, clauseTexts.size());
+        return results;
+    }
+
     public List<RiskAnalysisResponse> analyzeClausesBatch(List<RiskAnalysisRequest> requests) {
-        List<RiskAnalysisResponse> results = new ArrayList<>(Collections.nCopies(requests.size(), null));
+        List<String> clauseTexts = requests.stream()
+                .map(RiskAnalysisRequest::getClauseText)
+                .toList();
+
+        // 1. Single MGET check for all clauses
+        List<RiskAnalysisResponse> results = new ArrayList<>(getCachedAnalyses(clauseTexts));
         List<Integer> cacheMissIndices = new ArrayList<>();
 
-        // 1. Check Redis first for every individual clause
-        for (int i = 0; i < requests.size(); i++) {
-            RiskAnalysisRequest req = requests.get(i);
-            RiskAnalysisResponse cached = getCachedAnalysis(req.getClauseText());
-
-            if (cached != null) {
-                results.set(i, cached);
-                continue;
+        for (int i = 0; i < results.size(); i++) {
+            if (results.get(i) == null) {
+                cacheMissIndices.add(i);
             }
-            cacheMissIndices.add(i);
         }
 
         if (cacheMissIndices.isEmpty()) {
@@ -84,7 +118,7 @@ public class GeminiRiskAnalysisService {
         log.info("Risk analysis cache MISS for {} out of {} clauses. Processing in batches of {}.",
                 cacheMissIndices.size(), requests.size(), BATCH_SIZE);
 
-        // 2. Process cache misses in chunks of BATCH_SIZE (10 clauses per Gemini call)
+        // 2. Process cache misses in chunks of BATCH_SIZE
         for (int start = 0; start < cacheMissIndices.size(); start += BATCH_SIZE) {
             int end = Math.min(start + BATCH_SIZE, cacheMissIndices.size());
             List<Integer> chunkIndices = cacheMissIndices.subList(start, end);
@@ -109,7 +143,7 @@ public class GeminiRiskAnalysisService {
                 );
                 results.set(originalIndex, analysis);
 
-                String cacheKey = generateCacheKey(requests.get(originalIndex));
+                String cacheKey = generateCacheKey(requests.get(originalIndex).getClauseText());
                 try {
                     String serialized = objectMapper.writeValueAsString(analysis);
                     redisService.setValue(cacheKey, serialized, CACHE_TTL);
@@ -199,7 +233,11 @@ public class GeminiRiskAnalysisService {
     }
 
     public String generateCacheKey(RiskAnalysisRequest request) {
-        String input = String.valueOf(request.getClauseText());
+        return generateCacheKey(request.getClauseText());
+    }
+
+    public String generateCacheKey(String clauseText) {
+        String input = String.valueOf(clauseText);
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));
