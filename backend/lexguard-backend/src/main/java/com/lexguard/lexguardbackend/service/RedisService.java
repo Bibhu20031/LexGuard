@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
@@ -53,12 +54,34 @@ public class RedisService {
         }
     }
 
+    public boolean hasKey(String key) {
+        try {
+            return Boolean.TRUE.equals(redisTemplate.hasKey(key));
+        } catch (Exception e) {
+            log.warn("Redis unavailable during EXISTS for key {}: {}", key, e.getMessage());
+            return false;
+        }
+    }
+
     public Boolean deleteValue(String key) {
         try {
             return redisTemplate.delete(key);
         } catch (Exception e) {
             log.warn("Redis unavailable during DELETE for key {}: {}", key, e.getMessage());
             return false;
+        }
+    }
+
+    public long deleteValues(Collection<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return 0L;
+        }
+        try {
+            Long deleted = redisTemplate.delete(keys);
+            return deleted != null ? deleted : 0L;
+        } catch (Exception e) {
+            log.warn("Redis unavailable during batch DELETE for {} keys: {}", keys.size(), e.getMessage());
+            return 0L;
         }
     }
 }

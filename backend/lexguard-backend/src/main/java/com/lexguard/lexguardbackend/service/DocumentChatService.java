@@ -11,19 +11,33 @@ import com.lexguard.lexguardbackend.entity.User;
 import com.lexguard.lexguardbackend.repository.ChatMessageRepository;
 import com.lexguard.lexguardbackend.repository.ChatSessionRepository;
 import com.lexguard.lexguardbackend.repository.DocumentRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 
 @Service
 public class DocumentChatService {
 
     private static final int TOP_K_CLAUSES = 5;
+    private static final int HISTORY_WINDOW = 10;
+    private static final Duration CACHE_TTL = Duration.ofHours(6);
+    private static final String CACHE_PREFIX = "lexguard:chat:";
+
+    private static final Logger log = LoggerFactory.getLogger(DocumentChatService.class);
 
     private final ChatClient chatClient;
     private final DocumentRepository documentRepository;
@@ -31,6 +45,7 @@ public class DocumentChatService {
     private final ChatMessageRepository chatMessageRepository;
     private final CurrentUserService currentUserService;
     private final ClauseRetrievalService clauseRetrievalService;
+    private final RedisService redisService;
 
     public DocumentChatService(
             ChatClient.Builder chatClientBuilder,
@@ -38,7 +53,8 @@ public class DocumentChatService {
             ChatSessionRepository chatSessionRepository,
             ChatMessageRepository chatMessageRepository,
             CurrentUserService currentUserService,
-            ClauseRetrievalService clauseRetrievalService
+            ClauseRetrievalService clauseRetrievalService,
+            RedisService redisService
     ) {
         this.chatClient = chatClientBuilder.build();
         this.documentRepository = documentRepository;
@@ -46,6 +62,7 @@ public class DocumentChatService {
         this.chatMessageRepository = chatMessageRepository;
         this.currentUserService = currentUserService;
         this.clauseRetrievalService = clauseRetrievalService;
+        this.redisService = redisService;
     }
 
     public ChatResponse askQuestion(Long documentId, ChatRequest request) {
@@ -58,8 +75,25 @@ public class DocumentChatService {
         ChatSession session = resolveSession(request.getSessionId(), document, user, request.getQuestion());
 
 
+        String cacheKey = generateCacheKey(user.getId(), documentId, session.getId(), request.getQuestion());
+        String cachedAnswer = redisService.getValue(cacheKey);
+
+        if (cachedAnswer != null && !cachedAnswer.isBlank()) {
+            log.info("Chat cache HIT for userId={}, documentId={}, sessionId={}",
+                    user.getId(), documentId, session.getId());
+            persistTurn(session, request.getQuestion(), cachedAnswer);
+            return new ChatResponse(session.getId(), cachedAnswer);
+        }
+
+        log.info("Chat cache MISS for userId={}, documentId={}, sessionId={}",
+                user.getId(), documentId, session.getId());
+
+
         List<ChatMessage> recentMessages = new ArrayList<>(
-                chatMessageRepository.findTop10BySessionOrderByCreatedAtDesc(session)
+                chatMessageRepository.findBySessionOrderByCreatedAtDesc(
+                        session,
+                        PageRequest.of(0, HISTORY_WINDOW)
+                )
         );
         Collections.reverse(recentMessages);
 
@@ -68,7 +102,6 @@ public class DocumentChatService {
                 : recentMessages.stream()
                 .map(m -> m.getRole() + ": " + m.getContent())
                 .collect(Collectors.joining("\n"));
-
 
         List<org.springframework.ai.document.Document> relevantClauses =
                 clauseRetrievalService.findSimilarClausesForDocument(
@@ -82,7 +115,6 @@ public class DocumentChatService {
                 : relevantClauses.stream()
                 .map(org.springframework.ai.document.Document::getText)
                 .collect(Collectors.joining("\n\n---\n\n"));
-
 
         String prompt = """
                 You are LexGuard, a legal contract Q&A assistant.
@@ -102,36 +134,22 @@ public class DocumentChatService {
                 %s
                 """.formatted(clausesContext, historyText, request.getQuestion());
 
-        String answer = chatClient.prompt()
+        String rawAnswer = chatClient.prompt()
                 .user(prompt)
                 .call()
                 .content();
 
-        if (answer == null || answer.isBlank()) {
+        if (rawAnswer == null || rawAnswer.isBlank()) {
             throw new IllegalStateException("Gemini returned an empty answer");
         }
 
+        String answer = rawAnswer.trim();
 
-        LocalDateTime now = LocalDateTime.now();
+        // 5. Cache successful response in Redis and persist conversation turn in PostgreSQL
+        redisService.setValue(cacheKey, answer, CACHE_TTL);
+        persistTurn(session, request.getQuestion(), answer);
 
-        ChatMessage userMsg = new ChatMessage();
-        userMsg.setSession(session);
-        userMsg.setRole("USER");
-        userMsg.setContent(request.getQuestion());
-        userMsg.setCreatedAt(now);
-
-        ChatMessage assistantMsg = new ChatMessage();
-        assistantMsg.setSession(session);
-        assistantMsg.setRole("ASSISTANT");
-        assistantMsg.setContent(answer.trim());
-        assistantMsg.setCreatedAt(now.plusNanos(1_000_000)); // Guarantee deterministic ordering
-
-        chatMessageRepository.saveAll(List.of(userMsg, assistantMsg));
-
-        session.setUpdatedAt(LocalDateTime.now());
-        chatSessionRepository.save(session);
-
-        return new ChatResponse(session.getId(), answer.trim());
+        return new ChatResponse(session.getId(), answer);
     }
 
     public List<ChatSessionResponse> getSessionsForDocument(Long documentId) {
@@ -173,6 +191,27 @@ public class DocumentChatService {
                 .toList();
     }
 
+    private void persistTurn(ChatSession session, String question, String answer) {
+        LocalDateTime now = LocalDateTime.now();
+
+        ChatMessage userMsg = new ChatMessage();
+        userMsg.setSession(session);
+        userMsg.setRole("USER");
+        userMsg.setContent(question);
+        userMsg.setCreatedAt(now);
+
+        ChatMessage assistantMsg = new ChatMessage();
+        assistantMsg.setSession(session);
+        assistantMsg.setRole("ASSISTANT");
+        assistantMsg.setContent(answer);
+        assistantMsg.setCreatedAt(now.plusNanos(1_000_000));
+
+        chatMessageRepository.saveAll(List.of(userMsg, assistantMsg));
+
+        session.setUpdatedAt(LocalDateTime.now());
+        chatSessionRepository.save(session);
+    }
+
     private ChatSession resolveSession(Long sessionId, Document document, User user, String question) {
         if (sessionId != null) {
             return chatSessionRepository
@@ -188,6 +227,20 @@ public class DocumentChatService {
         newSession.setCreatedAt(now);
         newSession.setUpdatedAt(now);
         return chatSessionRepository.save(newSession);
+    }
+
+    private String generateCacheKey(Long userId, Long documentId, Long sessionId, String question) {
+        String normalizedQuestion = question.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+        String hashInput = userId + ":" + documentId + ":" + sessionId + ":" + normalizedQuestion;
+
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(hashInput.getBytes(StandardCharsets.UTF_8));
+            return CACHE_PREFIX + "u" + userId + ":d" + documentId + ":s" + sessionId + ":"
+                    + HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm is unavailable", e);
+        }
     }
 
     private String buildTitle(String question) {
